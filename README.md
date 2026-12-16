@@ -1,137 +1,160 @@
-*This project has been created as part of the 42 curriculum by faharila*
+*This project has been created as part of the 42 curriculum by faharila.*
 
-# call me maybe — Introduction to function calling in LLMs
+# call me maybe
+
+Introduction to function calling in LLMs.
 
 ## Description
 
-**Goal.** Large Language Models understand natural language but do not naturally produce structured, machine-executable output. This project builds a **function calling tool**: given a natural-language prompt, it does *not* answer the question, it returns the function to call and its typed arguments.
+Large language models are good with natural language but unreliable at producing
+structured output, especially small ones. This project translates a natural-language
+prompt into a **function call** (a function name plus typed arguments) instead of
+answering the question directly.
 
-Example: for the prompt `"What is the sum of 40 and 2?"` the program returns
+For example, `"What is the sum of 40 and 2?"` produces:
 
 ```json
 {"prompt": "What is the sum of 40 and 2?", "name": "fn_add_numbers", "parameters": {"a": 40.0, "b": 2.0}}
 ```
 
-**Overview.**
-- Model: **Qwen/Qwen3-0.6B** (small, notoriously unreliable at JSON when simply prompted: ~30% success).
-- Technique: **constrained decoding**. At each generation step the logits of every token that would break the JSON structure or the expected schema are set to `-inf`, so the output is guaranteed to be valid and schema-compliant, independently of the model's size.
-- The function is chosen **by the LLM** (no heuristics, no keyword matching).
-- Input: `functions_definition.json` (available functions) and `function_calling_tests.json` (prompts).
-- Output: `data/output/function_calling_results.json`.
-
-**Constraints of the project.**
-- Python **3.10+**, **flake8** compliant, fully type-hinted and checked with **mypy**, PEP 257 docstrings.
-- All classes use **pydantic** for validation. Allowed packages: `numpy`, `json`, `pydantic`.
-- Forbidden: `dspy` or any similar package, `pytorch`, `huggingface` package, `transformers`, `outlines`, etc. used directly by our code.
-- No use of private methods or attributes of the `llm_sdk` package.
-- Graceful error handling everywhere (try/except, context managers); the program must never crash and must print clear error messages.
-- No hardcoded solutions based on the provided examples: the input files change during peer review.
+The model used is `Qwen/Qwen3-0.6B`. Its output is guided by **constrained decoding**:
+at each generation step the logits of tokens that would break the JSON structure or the
+schema from `functions_definition.json` are set to `-inf`, so the result is always
+valid and parseable.
 
 ## Instructions
 
 ### Requirements
+
 - Python 3.10 or later
-- [`uv`](https://docs.astral.sh/uv/)
+- [uv](https://docs.astral.sh/uv/)
 
 ### Installation
 
 ```bash
-make install        # runs: uv sync
+make install    # uv sync + download of Qwen/Qwen3-0.6B (Hugging Face cache)
 ```
 
-The reviewer and the moulinette only run `uv sync`. `numpy` and `pydantic` are declared in `pyproject.toml` and locked in `uv.lock`. `llm_sdk/` is copied at the root, next to `src/`.
+`uv sync` alone is enough to run the project: the provided `llm_sdk/` package is
+declared as a local dependency and installs `torch`, `transformers` and
+`huggingface-hub`. The model is then downloaded automatically at the first run if
+`make model` was not run before.
+
+### Choosing where the model is stored
+
+The model is stored in the Hugging Face cache (`~/.cache/huggingface` by default).
+To use another folder:
+
+```bash
+make install HF_HOME=/path/to/folder              # via the Makefile
+uv run python -m src --model_dir /path/to/folder  # or with the option
+```
 
 ### Execution
 
 ```bash
 make run
-# or, explicitly:
-uv run python -m src [--functions_definition <function_definition_file>] [--input <input_file>] [--output <output_file>]
+# or, with custom paths:
+uv run python -m src \
+    --functions_definition data/input/functions_definition.json \
+    --input data/input/function_calling_tests.json \
+    --output data/output/function_calling_results.json
 ```
 
-By default the program reads from `data/input/` and writes to `data/output/`:
+By default, inputs are read from `data/input/` and the result is written to `data/output/`.
+
+### Other Makefile rules
+
+| Rule          | Description                                      |
+|---------------|--------------------------------------------------|
+| `make debug`  | Run the program under `pdb`                      |
+| `make lint`   | `flake8` and `mypy` with the mandatory flags     |
+| `make lint-strict` | `flake8` and `mypy --strict`                |
+| `make test`   | Run the unit tests                               |
+| `make clean`  | Remove caches and generated output               |
+
+## Algorithm explanation
+
+The answer is never generated freely. For each prompt, the program builds a text
+prompt (list of functions + the request) that ends with `{"name": "`, then builds
+the rest of the JSON `{"name": ..., "parameters": {...}}` step by step:
+
+1. **Vocabulary.** The vocabulary file maps token strings to ids. Tokens use the
+   byte-level BPE alphabet (`Ġ` stands for a space), so each token is converted back
+   to the raw bytes it represents (`src/vocabulary.py`). From these bytes, sets of
+   token ids are precomputed once: numeric tokens, tokens that may follow a number,
+   tokens that are safe inside a JSON string, and tokens that contain a closing quote.
+2. **Forced parts.** Keys and punctuation (`", "parameters": {`, `"a": `, ...) are
+   not generated: the text is appended to the context and encoded just before the
+   next model call. The model is never asked to produce structure.
+3. **Function name.** The candidates are the known function names (each followed by
+   its closing quote). At each step, only the tokens whose bytes are a prefix of the
+   remaining part of a candidate are allowed. The model picks the best of them, so the
+   name is always one of the defined functions and the choice is made by the LLM.
+4. **Arguments, by type from the schema.**
+   - `number` / `integer`: only the tokens that keep the text a valid JSON number
+     prefix (checked with a regular expression) are allowed. Once the number is
+     complete, it ends when the best "terminator" token (`,`, `}`, whitespace) scores
+     higher than the best digit token.
+   - `string`: only tokens without `"`, `\` or control characters are allowed, plus
+     tokens containing the closing quote, which end the string. The raw bytes are
+     decoded as UTF-8 at the end.
+   - `boolean`: same prefix mechanism as the function name with `true` / `false`.
+5. **Selection.** At every constrained step the model's logits are read, every
+   token outside the allowed set is ignored (equivalent to setting its logit to
+   `-inf`), and the highest remaining logit is chosen (greedy decoding, with NumPy).
+
+Because every token is checked against the structure and the schema, the output
+always parses and always matches `functions_definition.json`, whatever the model
+"wants" to say.
+
+## Design decisions
+
+- **Protocol-based model access** (`LanguageModel`): the decoder only needs
+  `get_logits_from_input_ids`, `get_path_to_vocab_file` and `encode`, so it can be
+  tested with a fake model, without downloading Qwen.
+- **Byte-level handling**: strings are accumulated as bytes and decoded at the end,
+  so tokens that contain only part of a multi-byte character are still usable.
+- **Pydantic everywhere** (`src/models.py`): input files and output entries are
+  validated, and clear error messages are shown for malformed files.
+- **Per-prompt error handling**: a failure on one prompt is reported and does not
+  stop the others; the program never ends with an unhandled exception.
+- **No heuristics for the choice of function**: the LLM chooses among the allowed
+  names; nothing is hardcoded from the example files.
+- **Known limits**: parameter types other than `number`, `integer`, `string` and
+  `boolean` are not supported (such functions are ignored with a warning), and
+  strings cannot contain backslashes or control characters.
+
+## Performance analysis
+
+*(To complete: accuracy, speed and reliability, with measured numbers.)*
+
+## Challenges faced
+
+*(To complete: difficulties encountered and how they were solved.)*
+
+## Testing strategy
+
+The unit tests (`make test`, pytest) use a fake language model, so they run without
+the real model:
+
+- an "oracle" model that prefers the characters of a known answer checks that
+  numbers, integers, strings (including the empty string) and booleans are decoded
+  correctly;
+- a purely **random** model (30 seeds) checks that the output is still valid and
+  matches the schema even when the model has no useful opinion;
+- tests of the vocabulary conversion, of invalid or missing input files, and of
+  the full pipeline output format (exact keys).
+
+*(To complete: add the manual tests done with the real Qwen3-0.6B model: ambiguous
+prompts, large numbers, special characters, and the measured results.)*
+
+## Example usage
 
 ```bash
-uv run python -m src \
-  --functions_definition data/input/functions_definition.json \
-  --input data/input/function_calling_tests.json \
-  --output data/output/function_calling_results.json
+uv run python -m src
+cat data/output/function_calling_results.json
 ```
-
-### Makefile rules
-
-| Rule | Description |
-|---|---|
-| `install` | Install dependencies (`uv sync`) |
-| `run` | Run the main script |
-| `debug` | Run the main script with `pdb` |
-| `clean` | Remove `__pycache__`, `.mypy_cache`, and other caches |
-| `lint` | `flake8 .` and `mypy . --warn-return-any --warn-unused-ignores --ignore-missing-imports --disallow-untyped-defs --check-untyped-defs` |
-| `lint-strict` | (optional) `flake8 .` and `mypy . --strict` |
-
-### Repository layout
-
-```
-.
-├── src/                  # implementation (run with: python -m src)
-├── llm_sdk/              # provided package (copied, unmodified)
-├── data/
-│   └── input/            # functions_definition.json, function_calling_tests.json
-├── pyproject.toml
-├── uv.lock
-├── Makefile
-├── .gitignore
-└── README.md
-```
-
-`data/output/` is **not** committed: it is generated during the peer review.
-
-### Input files
-
-`data/input/function_calling_tests.json`: array of prompts.
-
-```json
-[
-  {"prompt": "What is the sum of 2 and 3?"},
-  {"prompt": "Greet shrek"},
-  {"prompt": "Reverse the string 'hello'"}
-]
-```
-
-`data/input/functions_definition.json`: available functions (name, description, parameters with types, return type).
-
-```json
-[
-  {
-    "name": "fn_add_numbers",
-    "description": "Add two numbers together and return their sum.",
-    "parameters": {"a": {"type": "number"}, "b": {"type": "number"}},
-    "returns": {"type": "number"}
-  },
-  {
-    "name": "fn_greet",
-    "description": "Generate a greeting message for a person by name.",
-    "parameters": {"name": {"type": "string"}},
-    "returns": {"type": "string"}
-  },
-  {
-    "name": "fn_reverse_string",
-    "description": "Reverse a string and return the reversed result.",
-    "parameters": {"s": {"type": "string"}},
-    "returns": {"type": "string"}
-  }
-]
-```
-
-Both files may contain invalid JSON or be missing entirely: this is handled with clear error messages and no crash.
-
-### Output format
-
-A single file, `data/output/function_calling_results.json`: a JSON array where each object contains **exactly** these keys:
-
-- `prompt` (string): the original natural-language request
-- `name` (string): the name of the function to call
-- `parameters` (object): all required arguments, with the correct types
 
 ```json
 [
@@ -148,104 +171,14 @@ A single file, `data/output/function_calling_results.json`: a JSON array where e
 ]
 ```
 
-Validation rules: valid JSON (no trailing commas, no comments); keys and types match `functions_definition.json` exactly; no extra keys or prose; all required arguments present; argument types match the definition (number, string, boolean, ...).
-
-## Algorithm explanation
-
-The generation pipeline is: `Prompt -> Tokenization -> Input IDs -> LLM -> Logits -> Next token selection`, repeated token by token (each generated token is appended to the input). Constrained decoding intervenes at the last step:
-
-1. The model produces logits for all tokens in the vocabulary.
-2. We determine which tokens keep **both** a valid JSON structure **and** compliance with the expected schema.
-3. The logits of all other tokens are set to `-inf`.
-4. We select (argmax) only among the remaining valid tokens.
-
-**Vocabulary mapping.** The vocabulary file (`get_path_to_vocab_file()`) gives the correspondence between token IDs and token strings. It is loaded once and used to know, for any token, the exact text it would append to the output (taking into account markers such as `Ġ` for a leading space).
-
-**Step 1 — choosing the function (done by the LLM).** The prompt given to the model contains the user request and the list of available functions (names and descriptions). The output prefix is forced to `{"name": "` and the model then generates the function name under constraint: at each step only tokens that continue the name of at least one existing function are allowed (prefix matching over the set of names). When a name is complete, only the closing quote is allowed. The model's logits decide which function is selected, not heuristics.
-
-**Step 2 — generating the parameters.** Once the function is known, its parameter schema drives a small state machine that emits the structure (`, "parameters": {`, key names, `:`, separators, closing braces) as forced tokens, and lets the model fill only the **values**, constrained by type:
-- `number`: only tokens made of digits, an optional leading `-`, and at most one `.` (and exponent if supported) are allowed; the value can only be closed by a valid terminator (`,` or `}`) once it forms a valid number.
-- `string`: any token that does not break JSON string rules is allowed (escaping of `"`, `\`, control characters); the closing quote ends the value.
-- `boolean`: only `true` / `false`.
-- Other types defined in the schema are handled by extending the same state machine.
-
-**Guarantees.** Because only schema-valid tokens can ever be selected, every output is parseable JSON with the right keys and types. The final result is additionally validated with pydantic before being written. The `prompt` field is added by the program itself (copied from the input), not generated by the model.
-
-> TODO: adjust this section to match your final implementation (token masking strategy, number handling, caching, stop conditions).
-
-## Design decisions
-
-- **Pydantic models** for function definitions, prompts, and results (required by the subject), giving validation of input files and of the final output.
-- **Separation of concerns**: input loading/validation, vocabulary handling, constrained decoder, generation loop, output writing, and CLI live in separate modules in `src/`.
-- **Use of the public SDK API only** (`get_logits_from_input_ids`, `get_path_to_vocab_file`, `encode`, `decode`); no private methods or attributes of `llm_sdk`.
-- **Structure forced, values generated**: fixed JSON scaffolding is emitted deterministically; the model's capacity is spent only on the function choice and the argument values.
-- **Schema-driven**: nothing is hardcoded for the example functions; the decoder is built from whatever `functions_definition.json` contains.
-- **Error handling**: missing files, invalid JSON, invalid schemas, empty inputs, and model/tokenizer failures produce clear messages and a clean exit rather than a traceback. Files are always opened with context managers.
-- **Output folder** is created if it does not exist (it is not committed).
-
-> TODO: add your own decisions (data structures, caching of token texts, handling of numbers and special characters, etc.).
-
-## Performance analysis
-
-Targets from the subject:
-- **Accuracy**: 90%+ correct function selection and argument extraction.
-- **Reliability**: 100% valid JSON, schema-compliant outputs.
-- **Speed**: all test prompts processed in under 5 minutes on standard hardware.
-- **Robustness**: graceful handling of malformed inputs, missing files, and edge cases.
-
-> TODO: fill in with your measured results, e.g.:
-> - Accuracy: X / N prompts correct (function + arguments) on the provided tests and on your own extra tests.
-> - Validity: N / N outputs parse and validate against the schema.
-> - Speed: total time and average time per prompt, machine used (CPU/GPU).
-> - Optimizations used (caching of vocabulary strings, precomputed token masks, KV-cache if applicable).
-
-## Challenges faced
-
-> TODO: document the difficulties you actually encountered and how you solved them. Typical topics: mapping tokens to strings (leading-space markers such as `Ġ`), tokens spanning several JSON characters, constraining numbers token by token, escaping inside strings, deciding when a value ends, ambiguous prompts, runtime of masking over a large vocabulary.
-
-## Testing strategy
-
-- Unit tests (`pytest` or `unittest`, not submitted or graded) covering the loader, the constraint logic, and the output validation.
-- End-to-end runs with `make run`, then checking that `data/output/function_calling_results.json` exists, is valid JSON, has exactly the keys `prompt`, `name`, `parameters`, and that names and argument types match `functions_definition.json`.
-- Edge cases: empty strings, large numbers, special characters, wrong types, ambiguous prompts, functions with multiple parameters, new function sets and new prompts (no reliance on the provided examples).
-- Error cases: missing input files, invalid JSON, empty arrays, unwritable output path.
-- Static checks: `make lint` (and optionally `make lint-strict`).
-
-## Example usage
-
-```bash
-# Install
-make install
-
-# Run with default paths (reads data/input/, writes data/output/)
-make run
-
-# Run with explicit paths
-uv run python -m src \
-  --functions_definition data/input/functions_definition.json \
-  --input data/input/function_calling_tests.json \
-  --output data/output/function_calling_results.json
-
-# Debug and lint
-make debug
-make lint
-```
-
-## Bonus (optional)
-
-> List here only the bonus features that are **implemented and working** (you may be asked to demonstrate them): support for multiple models beyond Qwen3-0.6B, re-implemented tokenizer (using only `get_logits_from_input_ids` and `get_path_to_vocab_file`), advanced error recovery, performance optimizations (caching, batching), comprehensive test suite, visualization of the generation process, nested function arguments, public `encode`/`decode` implementation, and a demonstration of how encoding/decoding integrate with constrained decoding. Remove this section if none apply.
-
 ## Resources
 
-**References**
-- Qwen3 model card: https://huggingface.co/Qwen/Qwen3-0.6B
-- Byte-Pair Encoding / tokenization (Hugging Face tokenizers course): https://huggingface.co/learn/nlp-course/chapter6/5
-- JSON specification (RFC 8259): https://datatracker.ietf.org/doc/html/rfc8259
-- Pydantic documentation: https://docs.pydantic.dev
-- uv documentation: https://docs.astral.sh/uv/
-- flake8: https://flake8.pycqa.org — mypy: https://mypy.readthedocs.io — PEP 257: https://peps.python.org/pep-0257/
-- Articles on constrained / structured decoding for LLMs (e.g. grammar-constrained decoding, logit masking)
+- [Qwen3 model card](https://huggingface.co/Qwen/Qwen3-0.6B)
+- [Pydantic documentation](https://docs.pydantic.dev/)
+- [uv documentation](https://docs.astral.sh/uv/)
+- [JSON specification (json.org)](https://www.json.org/)
+- Articles and tutorials on constrained decoding and structured generation with LLMs
 
-**Use of AI**
+### Use of AI
 
-> TODO: describe honestly, per task and per part of the project, how AI was used. For example: understanding the generation pipeline and the idea of constrained decoding; help drafting the Makefile and `.gitignore`; help structuring this README; reviewing edge cases for tests. State which parts of the code you wrote yourself and that you reviewed, tested, and fully understand everything that was AI-assisted (peer review requires you to explain it).
+*(To complete: state for which tasks and which parts of the project AI was used, for example explanations of concepts, help with debugging, or drafting of the Makefile and README skeleton. Everything must be understood and reviewed by the author.)*

@@ -1,0 +1,40 @@
+[project]
+name = "call-me-maybe"
+version = "0.1.0"
+description = "Function calling with a small LLM (Qwen3-0.6B) using constrained decoding"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pydantic",
+    # Provided SDK (copied in ./llm_sdk); it brings torch, transformers
+    # and huggingface-hub, so a single `uv sync` is enough.
+    "llm-sdk",
+]
+
+[tool.uv]
+# Same versions as the lock file shipped with llm_sdk (the ones it was
+# tested with), to avoid surprises from newer releases.
+constraint-dependencies = [
+    "torch==2.10.0",
+    "transformers==5.0.0",
+    "huggingface-hub==1.4.0",
+]
+
+[tool.uv.sources]
+llm-sdk = { path = "llm_sdk", editable = true }
+
+[dependency-groups]
+dev = [
+    "flake8",
+    "mypy",
+    "pytest",
+]
+
+[tool.mypy]
+ignore_missing_imports = true
+exclude = ["\\.venv/", "llm_sdk/"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
