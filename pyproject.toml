@@ -7,14 +7,10 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy",
     "pydantic",
-    # Provided SDK (copied in ./llm_sdk); it brings torch, transformers
-    # and huggingface-hub, so a single `uv sync` is enough.
     "llm-sdk",
 ]
 
 [tool.uv]
-# Same versions as the lock file shipped with llm_sdk (the ones it was
-# tested with), to avoid surprises from newer releases.
 constraint-dependencies = [
     "torch==2.10.0",
     "transformers==5.0.0",
@@ -23,6 +19,11 @@ constraint-dependencies = [
 
 [tool.uv.sources]
 llm-sdk = { path = "llm_sdk", editable = true }
+
+[tool.uv.workspace]
+members = [
+    "call_me_maybe",
+]
 
 [dependency-groups]
 dev = [

@@ -8,8 +8,9 @@ import pytest
 
 from src.cli import main, run
 from src.files import DataFileError, load_functions, load_prompts
+from src.validate import main as validate_main
 
-from .fakes import FakeLLM, make_vocab_file
+from .fakes import FakeLLM, Target, make_vocab_file
 
 FUNCTIONS = [
     {
@@ -17,7 +18,17 @@ FUNCTIONS = [
         "description": "Greet a person.",
         "parameters": {"name": {"type": "string"}},
         "returns": {"type": "string"},
-    }
+    },
+    {
+        "name": "fn_substitute_string_with_regex",
+        "description": "Replace all matches of a regex in a string.",
+        "parameters": {
+            "source_string": {"type": "string"},
+            "regex": {"type": "string"},
+            "replacement": {"type": "string"},
+        },
+        "returns": {"type": "string"},
+    },
 ]
 
 
@@ -51,9 +62,8 @@ def test_pipeline_output_format(tmp_path: Path) -> None:
     functions = _write(tmp_path / "functions.json", FUNCTIONS)
     prompts = _write(tmp_path / "prompts.json", [{"prompt": "Greet bob"}])
     output = tmp_path / "out" / "result.json"
-    target = json.dumps({"name": "fn_greet", "parameters": {"name": "bob"}})
-    vocab_path = make_vocab_file(tmp_path / "v.json")
-    model = FakeLLM(vocab_path, {"Greet bob": target})
+    targets: dict[str, Target] = {"Greet bob": ("fn_greet", {"name": "bob"})}
+    model = FakeLLM(make_vocab_file(tmp_path / "v.json"), targets)
     assert run(functions, prompts, output, model) == 0
     data = json.loads(output.read_text(encoding="utf-8"))
     assert data == [
@@ -63,6 +73,37 @@ def test_pipeline_output_format(tmp_path: Path) -> None:
             "parameters": {"name": "bob"},
         }
     ]
+
+
+def test_pipeline_regex_is_escaped_in_the_result_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    request = "Replace all numbers in 'Hello 34' with NUMBERS"
+    arguments = {
+        "source_string": "Hello 34",
+        "regex": r"\d+",
+        "replacement": "NUMBERS",
+    }
+    functions = _write(tmp_path / "functions.json", FUNCTIONS)
+    prompts = _write(tmp_path / "prompts.json", [{"prompt": request}])
+    output = tmp_path / "result.json"
+    targets: dict[str, Target] = {
+        request: ("fn_substitute_string_with_regex", arguments)
+    }
+    model = FakeLLM(make_vocab_file(tmp_path / "v.json"), targets)
+    assert run(functions, prompts, output, model) == 0
+    text = output.read_text(encoding="utf-8")
+    assert '"regex": "\\\\d+"' in text  # \d+ is written as \\d+ in JSON
+    entry = json.loads(text)[0]
+    assert entry["parameters"]["regex"] == r"\d+"
+    assert list(entry) == ["prompt", "name", "parameters"]
+    assert "LLM calls" in capsys.readouterr().out
+    # The command line validator agrees.
+    assert validate_main([
+        "--functions_definition", str(functions),
+        "--input", str(prompts),
+        "--output", str(output),
+    ]) == 0
 
 
 def test_model_dir_sets_hf_home(
@@ -84,3 +125,24 @@ def test_main_reports_errors_without_crashing(
     code = main(["--functions_definition", str(tmp_path / "missing.json")])
     assert code == 1
     assert "Error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("content", [[], [{"prompt": ""}], [{"prompt": "  "}]])
+def test_no_prompt_is_an_error(tmp_path: Path, content: list[object]) -> None:
+    path = _write(tmp_path / "prompts.json", content)
+    with pytest.raises(DataFileError, match="prompt"):
+        load_prompts(path)
+
+
+def test_main_reports_missing_prompts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    functions = _write(tmp_path / "f.json", FUNCTIONS)
+    prompts = _write(tmp_path / "p.json", [])
+    code = main([
+        "--functions_definition", str(functions),
+        "--input", str(prompts),
+        "--output", str(tmp_path / "out.json"),
+    ])
+    assert code == 1
+    assert "does not contain any prompt" in capsys.readouterr().err

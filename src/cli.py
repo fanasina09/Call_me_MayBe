@@ -4,22 +4,55 @@ import argparse
 import importlib
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .decoder import ConstrainedDecoder, DecodingError, LanguageModel
+from pydantic import BaseModel, ConfigDict, Field
+
+from .decoder import ConstrainedDecoder, DecodingError
 from .files import (
+    DEFAULT_FUNCTIONS,
+    DEFAULT_INPUT,
+    DEFAULT_OUTPUT,
     DataFileError,
+    load_existing_results,
     load_functions,
     load_prompts,
     write_results,
 )
 from .models import FunctionCallResult
-from .vocabulary import Vocabulary, VocabularyError
+from .recovery import decode_with_recovery
+from .tokenizer import Tokenizer
+from .validate import validate_results
+from .visualize import TerminalVisualizer
+from .vocabulary import VocabularyError
 
-DEFAULT_FUNCTIONS = Path("data/input/functions_definition.json")
-DEFAULT_INPUT = Path("data/input/function_calling_tests.json")
-DEFAULT_OUTPUT = Path("data/output/function_calling_results.json")
+DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
+
+
+class RunOptions(BaseModel):
+    """Options of a run that do not concern the files.
+
+    Attributes:
+        stream: Type the JSON answers live, like a chat assistant.
+        trace: Show every step (encode, constraint, decode).
+        delay: Seconds between two characters (stream) or lines (trace).
+        color: Use ANSI colors in the visualization.
+        resume: Keep the results already saved in the output file.
+        retries: Retries after a transient model failure.
+        out: Where the visualization is written (default: stdout).
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    stream: bool = False
+    trace: bool = False
+    delay: float = Field(default=0.0, ge=0)
+    color: bool = False
+    resume: bool = False
+    retries: int = Field(default=2, ge=0)
+    out: Any = None
 
 
 class ModelLoadError(Exception):
@@ -58,11 +91,44 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="folder where the LLM is downloaded/cached (sets HF_HOME; "
         "default: Hugging Face default cache)",
     )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Hugging Face model name (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="show the answer being typed live, like a chat assistant",
+    )
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="show each step: encode, constrained choice, decode",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="seconds between characters in --stream (e.g. 0.02) or "
+        "between lines in --trace",
+    )
+    parser.add_argument(
+        "--no_color", action="store_true", help="no ANSI colors"
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="keep the results already saved in the output file",
+    )
     return parser.parse_args(argv)
 
 
-def load_model() -> LanguageModel:
-    """Instantiate the provided ``llm_sdk`` model (Qwen3-0.6B).
+def load_model(name: Optional[str] = None) -> Any:
+    """Instantiate the provided ``llm_sdk`` model.
+
+    Args:
+        name: Hugging Face model name (the SDK default when None).
 
     Raises:
         ModelLoadError: If the SDK is missing or the model fails to load.
@@ -87,7 +153,7 @@ def load_model() -> LanguageModel:
             f"({last_error})."
         )
     try:
-        model: LanguageModel = model_class()
+        model = model_class(model_name=name) if name else model_class()
     except Exception as exc:  # the SDK may raise anything while loading
         raise ModelLoadError(f"Cannot load the model: {exc}") from exc
     return model
@@ -97,7 +163,9 @@ def run(
     functions_path: Path,
     input_path: Path,
     output_path: Path,
-    model: Optional[LanguageModel] = None,
+    model: Optional[Any] = None,
+    options: Optional[RunOptions] = None,
+    model_name: Optional[str] = None,
 ) -> int:
     """Process every prompt and write the result file.
 
@@ -106,36 +174,107 @@ def run(
         input_path: Prompts JSON file.
         output_path: Where the results are written.
         model: Language model to use (loaded from llm_sdk when None).
+        options: Visualization, resume and retry options.
+        model_name: Model to load when ``model`` is None.
 
     Returns:
-        0 when every prompt was processed, 1 otherwise.
+        0 when every prompt was processed and the result file is valid,
+        1 otherwise.
     """
+    opts = options or RunOptions()
     functions = load_functions(functions_path)
     prompts = load_prompts(input_path)
     if model is None:
-        model = load_model()
-    vocab = Vocabulary.from_file(model.get_path_to_vocab_file())
-    decoder = ConstrainedDecoder(model, vocab, functions)
+        model = load_model(model_name)
+    tokenizer = Tokenizer.from_model(model)
+    observer: Optional[TerminalVisualizer] = None
+    if opts.stream or opts.trace:
+        observer = TerminalVisualizer(
+            mode="trace" if opts.trace else "stream",
+            delay=opts.delay,
+            color=opts.color,
+            out=opts.out,
+        )
+    decoder = ConstrainedDecoder(
+        llm=model,
+        tokenizer=tokenizer,
+        functions=functions,
+        observer=observer,
+        top_k=3 if opts.trace else 0,
+    )
     for name in decoder.skipped:
         print(
             f"Warning: '{name}' ignored (unsupported parameter type).",
             file=sys.stderr,
         )
+    texts = [item.prompt for item in prompts]
     results: list[FunctionCallResult] = []
+    if opts.resume:
+        results = load_existing_results(output_path, texts)
+        if results:
+            print(f"Resuming: {len(results)} result(s) already saved.")
+    done: dict[str, FunctionCallResult] = {r.prompt: r for r in results}
     failures = 0
-    for number, item in enumerate(prompts, start=1):
-        try:
-            results.append(decoder.decode(item.prompt))
-            print(f"[{number}/{len(prompts)}] {results[-1].name}")
-        except DecodingError as exc:
-            failures += 1
+    started = time.perf_counter()
+    try:
+        for number, text in enumerate(texts, start=1):
+            if number <= len(results):
+                continue
+            if text in done:  # same request twice: same answer
+                results.append(done[text])
+                continue
+            calls_before = decoder.llm_calls
+            prompt_started = time.perf_counter()
+            notes: list[str] = []
+            try:
+                result = decode_with_recovery(
+                    decoder, text, retries=opts.retries, notes=notes
+                )
+            except DecodingError as exc:
+                failures += 1
+                print(
+                    f"[{number}/{len(texts)}] skipped ({exc})",
+                    file=sys.stderr,
+                )
+                continue
+            except Exception as exc:  # transient errors that kept failing
+                failures += 1
+                print(
+                    f"[{number}/{len(texts)}] skipped (model error: {exc})",
+                    file=sys.stderr,
+                )
+                continue
+            results.append(result)
+            done[text] = result
+            write_results(output_path, results)  # checkpoint
             print(
-                f"[{number}/{len(prompts)}] skipped ({exc})",
-                file=sys.stderr,
+                f"[{number}/{len(texts)}] {result.name} "
+                f"({time.perf_counter() - prompt_started:.1f}s, "
+                f"{decoder.llm_calls - calls_before} LLM calls)"
             )
+            for note in notes + [f"warning: {w}" for w in decoder.warnings]:
+                print(f"    {note}", file=sys.stderr)
+    except KeyboardInterrupt:
+        write_results(output_path, results)
+        print(
+            f"Interrupted: {len(results)} result(s) saved in {output_path} "
+            "(use --resume to continue).",
+            file=sys.stderr,
+        )
+        return 1
+    elapsed = time.perf_counter() - started
     write_results(output_path, results)
-    print(f"{len(results)} result(s) written to {output_path}")
-    return 0 if failures == 0 else 1
+    print(
+        f"{len(results)} result(s) written to {output_path} in "
+        f"{elapsed:.1f}s ({decoder.llm_calls} LLM calls, "
+        f"{decoder.cache_hits} avoided by the cache)"
+    )
+    problems = validate_results(
+        functions, [result.model_dump() for result in results]
+    )
+    for problem in problems:
+        print(f"Invalid output: {problem}", file=sys.stderr)
+    return 0 if failures == 0 and not problems else 1
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -145,7 +284,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Must be set before llm_sdk (huggingface_hub) is imported.
         os.environ["HF_HOME"] = str(args.model_dir.expanduser().resolve())
     try:
-        return run(args.functions_definition, args.input, args.output)
+        options = RunOptions(
+            stream=args.stream,
+            trace=args.trace,
+            delay=args.delay,
+            color=not args.no_color and sys.stdout.isatty()
+            and "NO_COLOR" not in os.environ,
+            resume=args.resume,
+        )
+        return run(
+            args.functions_definition,
+            args.input,
+            args.output,
+            options=options,
+            model_name=args.model,
+        )
     except (DataFileError, VocabularyError, ModelLoadError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
     except KeyboardInterrupt:
